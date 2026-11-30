@@ -1,0 +1,16 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.spec
+
+# 视频和识别结果不入库
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.flv
+*.webm
+*.srt
+*.txt
+!requirements.txt

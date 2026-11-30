@@ -1,0 +1,6 @@
+rapidocr-onnxruntime==1.4.4
+opencv-python-headless==5.1.0.95
+onnxruntime==1.32.0
+numpy==2.4.6
+tkinterdnd2==0.7.0
+pyinstaller==6.22.3
