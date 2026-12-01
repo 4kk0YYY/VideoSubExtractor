@@ -10,10 +10,12 @@ from tkinter import filedialog, messagebox, ttk
 import subextract as core
 
 APP_NAME = "视频硬字幕提取"
-VERSION = "1.0.0"
-VIDEO_EXT = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".webm", ".ts", ".m4v")
+VERSION = "1.1.0"
+VIDEO_EXT = core.VIDEO_EXT
+MARKS = {"wait": "", "run": "⏳ ", "ok": "✔ ", "skip": "⏭ ", "fail": "✘ "}
 PREVIEW_W, PREVIEW_H = 480, 270
 FPS_CHOICES = {"每秒 1 帧（推荐）": 1.0, "每 2 秒 1 帧（更快）": 0.5, "每秒 2 帧（更准）": 2.0}
+PERF_CHOICES = {"不卡顿（推荐）": 1, "均衡": 2, "最快（较占 CPU）": 4}
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -28,6 +30,7 @@ class App(BaseTk):
         self.title(f"{APP_NAME} v{VERSION}")
         self.minsize(900, 600)
         self.files = []
+        self.names = []                 # 列表里显示的名字（文件夹里的视频显示相对路径）
         self.preview_frame = None       # 当前预览的原始帧（numpy）
         self.preview_img = None         # 防止 PhotoImage 被回收
         self.q = queue.Queue()
@@ -38,6 +41,9 @@ class App(BaseTk):
         self.top_var = tk.DoubleVar(value=75)
         self.bot_var = tk.DoubleVar(value=100)
         self.fps_var = tk.StringVar(value=list(FPS_CHOICES)[0])
+        self.perf_var = tk.StringVar(value=list(PERF_CHOICES)[0])
+        self.recursive_var = tk.BooleanVar(value=True)
+        self.skip_var = tk.BooleanVar(value=True)
 
         self._build_ui()
         self.add_files(initial_files)
@@ -61,17 +67,26 @@ class App(BaseTk):
         root.rowconfigure(3, weight=1)
 
         # 左：文件列表
-        left = ttk.LabelFrame(root, text=" 视频列表（可直接把视频拖进窗口） ", padding=8)
+        left = ttk.LabelFrame(root, text=" 视频列表（可直接把视频或文件夹拖进窗口） ", padding=8)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         left.rowconfigure(0, weight=1)
         left.columnconfigure(0, weight=1)
         self.listbox = tk.Listbox(left, activestyle="none", selectmode="extended",
                                   borderwidth=1, relief="solid", highlightthickness=0)
-        self.listbox.grid(row=0, column=0, columnspan=3, sticky="nsew")
+        self.listbox.grid(row=0, column=0, sticky="nsew")
         self.listbox.bind("<<ListboxSelect>>", lambda e: self._on_select())
-        ttk.Button(left, text="添加视频…", command=self._pick_files).grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(left, text="移除选中", command=self._remove_selected).grid(row=1, column=1, padx=6, pady=(8, 0))
-        ttk.Button(left, text="清空", command=self._clear).grid(row=1, column=2, pady=(8, 0))
+        btns = ttk.Frame(left)
+        btns.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(btns, text="添加视频…", command=self._pick_files).pack(side="left")
+        ttk.Button(btns, text="添加文件夹…", command=self._pick_folder).pack(side="left", padx=6)
+        ttk.Button(btns, text="清空", command=self._clear).pack(side="right")
+        ttk.Button(btns, text="移除选中", command=self._remove_selected).pack(side="right", padx=6)
+        opts = ttk.Frame(left)
+        opts.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        ttk.Checkbutton(opts, text="包含子文件夹", variable=self.recursive_var).pack(side="left")
+        ttk.Checkbutton(opts, text="跳过已有字幕的视频", variable=self.skip_var).pack(side="left", padx=12)
+        self.count_label = ttk.Label(opts, foreground="#666")
+        self.count_label.pack(side="right")
 
         # 右：预览 + 参数
         right = ttk.LabelFrame(root, text=" 字幕区域（在画面上拖动框选） ", padding=8)
@@ -95,8 +110,11 @@ class App(BaseTk):
         ttk.Label(right, text="抽帧频率").grid(row=3, column=0, sticky="e", pady=(10, 0))
         ttk.Combobox(right, textvariable=self.fps_var, values=list(FPS_CHOICES), state="readonly",
                      width=20).grid(row=3, column=1, columnspan=3, sticky="w", pady=(10, 0))
+        ttk.Label(right, text="性能模式").grid(row=4, column=0, sticky="e", pady=(6, 0))
+        ttk.Combobox(right, textvariable=self.perf_var, values=list(PERF_CHOICES), state="readonly",
+                     width=20).grid(row=4, column=1, columnspan=3, sticky="w", pady=(6, 0))
         ttk.Label(right, text="输出：视频同目录下的同名 .srt（带时间轴）和 .txt（纯文本）",
-                  foreground="#666").grid(row=4, column=0, columnspan=4, sticky="w", pady=(10, 0))
+                  foreground="#666").grid(row=5, column=0, columnspan=4, sticky="w", pady=(10, 0))
 
         # 中：按钮 + 进度
         bar = ttk.Frame(root)
@@ -137,22 +155,49 @@ class App(BaseTk):
         added = 0
         for p in paths:
             if os.path.isdir(p):
-                for name in sorted(os.listdir(p)):
-                    if name.lower().endswith(VIDEO_EXT):
-                        added += self._add_one(os.path.join(p, name))
+                videos = core.find_videos(p, self.recursive_var.get())
+                if not videos:
+                    self._log(f"文件夹里没有找到视频：{p}", "err")
+                for v in videos:
+                    added += self._add_one(v, os.path.relpath(v, p))
             else:
                 added += self._add_one(p)
         if added and not self.listbox.curselection():
             self.listbox.selection_set(len(self.files) - added)
             self._on_select()
+        self._update_count()
 
-    def _add_one(self, p):
+    def _add_one(self, p, name=None):
         p = os.path.abspath(p)
         if not os.path.isfile(p) or p in self.files:
             return 0
         self.files.append(p)
-        self.listbox.insert("end", os.path.basename(p))
+        self.names.append(name or os.path.basename(p))
+        self.listbox.insert("end", self.names[-1])
         return 1
+
+    def _pick_folder(self):
+        folder = filedialog.askdirectory(title="选择包含视频的文件夹")
+        if folder:
+            self.add_files([folder])
+
+    def _set_mark(self, i, mark):
+        if i >= len(self.files):
+            return
+        selected = i in self.listbox.curselection()
+        self.listbox.delete(i)
+        self.listbox.insert(i, MARKS[mark] + self.names[i])
+        colors = {"ok": "#2e7d32", "fail": "#c62828", "skip": "#888", "run": "#0a6ebd"}
+        self.listbox.itemconfig(i, foreground=colors.get(mark, ""))
+        if selected:
+            self.listbox.selection_set(i)
+        if mark == "run":
+            self.listbox.see(i)
+
+    def _update_count(self):
+        n = len(self.files)
+        done = sum(1 for f in self.files if core.has_subtitle(f))
+        self.count_label.config(text=f"共 {n} 个，{done} 个已有字幕" if n else "")
 
     def _pick_files(self):
         paths = filedialog.askopenfilenames(
@@ -161,17 +206,25 @@ class App(BaseTk):
         self.add_files(paths)
 
     def _remove_selected(self):
+        if self.worker and self.worker.is_alive():
+            return
         for i in reversed(self.listbox.curselection()):
             self.listbox.delete(i)
             del self.files[i]
+            del self.names[i]
         self.preview_frame = None
         self._draw_preview()
+        self._update_count()
 
     def _clear(self):
+        if self.worker and self.worker.is_alive():
+            return
         self.listbox.delete(0, "end")
         self.files.clear()
+        self.names.clear()
         self.preview_frame = None
         self._draw_preview()
+        self._update_count()
 
     def _on_select(self):
         sel = self.listbox.curselection()
@@ -244,7 +297,10 @@ class App(BaseTk):
         self.start_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
         self._log_clear()
-        args = (list(self.files), self._region(), FPS_CHOICES[self.fps_var.get()])
+        for i in range(len(self.files)):
+            self._set_mark(i, "wait")
+        args = (list(self.files), self._region(), FPS_CHOICES[self.fps_var.get()],
+                PERF_CHOICES[self.perf_var.get()], self.skip_var.get())
         self.worker = threading.Thread(target=self._run, args=args, daemon=True)
         self.worker.start()
 
@@ -253,14 +309,20 @@ class App(BaseTk):
         self.stop_btn.config(state="disabled")
         self.status.config(text="正在取消…")
 
-    def _run(self, files, region, fps):
+    def _run(self, files, region, fps, threads, skip_existing):
         q = self.q
         n = len(files)
-        ok_count = 0
+        ok_count = skip_count = fail_count = 0
         for i, path in enumerate(files):
             if self.stop_flag.is_set():
                 break
             name = os.path.basename(path)
+            if skip_existing and core.has_subtitle(path):
+                skip_count += 1
+                q.put(("item", i, "skip"))
+                q.put(("log", f"⏭ [{i + 1}/{n}] 已有字幕，跳过：{name}", None))
+                continue
+            q.put(("item", i, "run"))
             q.put(("log", f"\n▶ [{i + 1}/{n}] {name}", "info"))
             q.put(("status", f"[{i + 1}/{n}] 加载中…"))
 
@@ -270,17 +332,21 @@ class App(BaseTk):
                     q.put(("log", text, None))
 
             try:
-                segs = core.extract_ocr(path, region, fps, progress=progress,
+                segs = core.extract_ocr(path, region, fps, threads=threads, progress=progress,
                                         log=lambda s: q.put(("log", s, "info")),
                                         should_stop=self.stop_flag.is_set)
                 if self.stop_flag.is_set():
+                    q.put(("item", i, "wait"))
                     break
                 srt, txt = core.save_outputs(path, segs)
                 ok_count += 1
+                q.put(("item", i, "ok"))
                 q.put(("log", f"✔ 共 {len(segs)} 条，已保存：\n  {srt}\n  {txt}", "info"))
             except Exception as e:  # noqa: BLE001
+                fail_count += 1
+                q.put(("item", i, "fail"))
                 q.put(("log", f"✘ 失败：{e}", "err"))
-        q.put(("done", ok_count, n))
+        q.put(("done", ok_count, skip_count, fail_count, n))
 
     def _poll(self):
         try:
@@ -295,14 +361,21 @@ class App(BaseTk):
                 elif kind == "status":
                     self.progress["value"] = 0
                     self.status.config(text=msg[1])
+                elif kind == "item":
+                    self._set_mark(msg[1], msg[2])
                 elif kind == "done":
+                    _, ok, skipped, failed, total = msg
                     self.start_btn.config(state="normal")
                     self.stop_btn.config(state="disabled")
+                    self._update_count()
                     stopped = self.stop_flag.is_set()
-                    self.status.config(text="已取消" if stopped else f"完成 {msg[1]}/{msg[2]}")
-                    if not stopped:
+                    summary = f"成功 {ok}，跳过 {skipped}，失败 {failed}，共 {total} 个"
+                    self.status.config(text="已取消" if stopped else f"完成 {ok + skipped}/{total}")
+                    if stopped:
+                        self._log(f"\n已取消：{summary}。", "info")
+                    else:
                         self.progress["value"] = 100
-                        self._log(f"\n全部完成：成功 {msg[1]} 个，共 {msg[2]} 个。", "info")
+                        self._log(f"\n全部完成：{summary}。", "info")
         except queue.Empty:
             pass
         self.after(100, self._poll)
@@ -326,6 +399,7 @@ def main():
             sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
         sys.argv = [sys.argv[0]] + sys.argv[2:]
         return core.main()
+    core.set_low_priority()
     try:  # 高分屏下字体清晰
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)

@@ -17,18 +17,76 @@ import os
 import sys
 import time
 
-_ENGINE = None
+VIDEO_EXT = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".webm", ".ts", ".m4v")
+_ENGINES = {}
 
 
-def get_engine(max_width=960):
-    """RapidOCR 引擎只加载一次。"""
-    global _ENGINE
-    if _ENGINE is None:
+def find_videos(path, recursive=True):
+    """路径是文件就返回它；是文件夹就找出其中的视频（可含子文件夹），按路径排序。"""
+    if os.path.isfile(path):
+        return [os.path.abspath(path)]
+    found = []
+    if os.path.isdir(path):
+        if recursive:
+            for root, dirs, files in os.walk(path):
+                dirs.sort()
+                found += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(VIDEO_EXT)]
+        else:
+            found = [os.path.join(path, f) for f in sorted(os.listdir(path))
+                     if f.lower().endswith(VIDEO_EXT) and os.path.isfile(os.path.join(path, f))]
+    return [os.path.abspath(f) for f in found]
+
+
+def has_subtitle(video):
+    return os.path.isfile(os.path.splitext(video)[0] + ".srt")
+
+
+def get_engine(threads=1, max_width=960):
+    """RapidOCR 引擎按线程数缓存，只加载一次。"""
+    if threads not in _ENGINES:
         from rapidocr_onnxruntime import RapidOCR
-        # 默认会把短边放大到 736，宽扁的字幕条会被放大成巨图，慢 10 倍以上；
-        # 改为长边不超过 960 且不放大；字幕都是横排，关掉方向分类。
-        _ENGINE = RapidOCR(det_limit_type="max", det_limit_side_len=max_width, use_cls=False)
-    return _ENGINE
+        # 1) 默认会把短边放大到 736，宽扁的字幕条会被放大成巨图，慢 10 倍以上；
+        #    改为长边不超过 960 且不放大；字幕都是横排，关掉方向分类。
+        # 2) 默认线程数 = 全部核心，在 20 线程的 CPU 上线程互相抢占，反而更慢且整机卡顿。
+        #    实测 1 线程：速度只比 4 线程慢约 20%，CPU 占用却只有 1/7。
+        _ENGINES[threads] = RapidOCR(det_limit_type="max", det_limit_side_len=max_width,
+                                     use_cls=False, intra_op_num_threads=threads,
+                                     inter_op_num_threads=1)
+    return _ENGINES[threads]
+
+
+def set_low_priority():
+    """把本进程优先级降为“低于正常”，避免抢占前台程序。"""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.SetPriorityClass.restype = wintypes.BOOL
+            k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            os.nice(10)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def open_video(video):
+    """优先用显卡硬件解码（不支持时 OpenCV 会自动回落到 CPU），解码线程限制为 2。"""
+    import cv2
+    cv2.setNumThreads(1)
+    params = [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY,
+              cv2.CAP_PROP_N_THREADS, 2]
+    cap = cv2.VideoCapture(video, cv2.CAP_FFMPEG, params)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(video)
+    hw = cap.get(cv2.CAP_PROP_HW_ACCELERATION) if cap.isOpened() else 0
+    return cap, bool(hw)
 
 
 # ---------------------------------------------------------------- 输出
@@ -81,7 +139,7 @@ def read_preview_frame(video, at=0.3):
 
 # ---------------------------------------------------------------- OCR
 def extract_ocr(video, region=(0.75, 1.0), sample_fps=1.0, diff_th=6.0,
-                min_score=0.6, min_dur=0.3, max_width=960,
+                min_score=0.6, min_dur=0.3, max_width=960, threads=1,
                 progress=None, log=print, should_stop=None):
     """
     progress(百分比 0-100, 已识别文本或 None)
@@ -91,14 +149,15 @@ def extract_ocr(video, region=(0.75, 1.0), sample_fps=1.0, diff_th=6.0,
     import cv2
     import numpy as np
 
-    engine = get_engine(max_width)
-    cap = cv2.VideoCapture(video)
+    engine = get_engine(threads, max_width)
+    cap, hw = open_video(video)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开视频：{video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     step = max(1, int(round(fps / sample_fps)))
-    log(f"帧率 {fps:.2f}，时长 {total / fps / 60:.1f} 分钟，每 {step} 帧取 1 帧")
+    log(f"帧率 {fps:.2f}，时长 {total / fps / 60:.1f} 分钟，每 {step} 帧取 1 帧，"
+        f"{'显卡' if hw else 'CPU'}解码，识别线程 {threads}")
 
     raw = []            # [(时间, 文本)]
     last_gray = None
@@ -149,43 +208,78 @@ def extract_ocr(video, region=(0.75, 1.0), sample_fps=1.0, diff_th=6.0,
     cap.release()
     log(f"抽帧 {len(raw)}，实际识别 {ocr_calls} 次，用时 {time.time() - t0:.1f} 秒")
 
-    # 合并连续相同/相似文本
-    interval = step / fps
-    segs = []
+    return merge_samples(raw, step / fps, min_dur)
+
+
+def merge_samples(raw, interval, min_dur=0.3):
+    """
+    把逐帧识别结果合并成字幕条。
+    1) 连续完全相同的文本合成一段；
+    2) 只出现 1 帧、且与相邻段相似的文本视为识别误差，并入相邻段。
+       连续多帧都稳定的文本即使只差一个字（如“第1集”“第2集”）也保留为独立字幕。
+    """
+    runs = []                                   # [开始, 结束, 文本, 帧数]
     for t, text in raw:
-        if segs and similar(segs[-1][2], text):
-            segs[-1][1] = t + interval
-            if len(text) > len(segs[-1][2]):      # 保留识别更完整的版本
-                segs[-1][2] = text
+        if runs and runs[-1][2] == text:
+            runs[-1][1] = t + interval
+            runs[-1][3] += 1
         else:
-            segs.append([t, t + interval, text])
-    return [(s, e, txt) for s, e, txt in segs if txt and e - s >= min_dur]
+            runs.append([t, t + interval, text, 1])
+
+    segs = []
+    for r in runs:
+        prev = segs[-1] if segs else None
+        if prev and prev[2] and r[2] and (prev[3] == 1 or r[3] == 1) and similar(prev[2], r[2], 0.6):
+            if r[3] > prev[3] or (r[3] == prev[3] and len(r[2]) > len(prev[2])):
+                prev[2] = r[2]                  # 保留出现更多次 / 更完整的版本
+            prev[1] = r[1]
+            prev[3] += r[3]
+        else:
+            segs.append(list(r))
+    return [(s, e, txt) for s, e, txt, _ in segs if txt and e - s >= min_dur]
 
 
 # ---------------------------------------------------------------- 命令行
 def main():
     p = argparse.ArgumentParser(description="轻量视频硬字幕提取（画面 OCR）")
-    p.add_argument("video", nargs="+", help="视频文件（可多个）")
+    p.add_argument("video", nargs="+", help="视频文件或文件夹（可多个）")
+    p.add_argument("--no-recursive", action="store_true", help="文件夹不包含子文件夹")
+    p.add_argument("--redo", action="store_true", help="已有同名 .srt 的视频也重新提取（默认跳过）")
     p.add_argument("--region", default="0.75,1.0",
                    help="字幕区域，画面高度的比例 起,止（默认 0.75,1.0 即下方 1/4）")
     p.add_argument("--fps", type=float, default=1.0,
                    help="每秒抽帧数（默认 1；0.5 = 每 2 秒一帧）")
+    p.add_argument("--threads", type=int, default=1,
+                   help="识别线程数（默认 1，最不卡；4 约快 20%%，但 CPU 占用高很多）")
     a = p.parse_args()
 
+    set_low_priority()
     region = tuple(float(x) for x in a.region.split(","))
-    for v in a.video:
-        if not os.path.isfile(v):
-            print(f"找不到文件：{v}")
+    videos = []
+    for path in a.video:
+        found = find_videos(path, not a.no_recursive)
+        if not found:
+            print(f"找不到视频：{path}")
+        videos += [v for v in found if v not in videos]
+    done = skipped = failed = 0
+    for i, v in enumerate(videos, 1):
+        if not a.redo and has_subtitle(v):
+            print(f"\n[{i}/{len(videos)}] 跳过（已有字幕）：{v}")
+            skipped += 1
             continue
-        print(f"\n=== {v} ===")
+        print(f"\n[{i}/{len(videos)}] {v}")
         try:
-            segs = extract_ocr(v, region, a.fps,
+            segs = extract_ocr(v, region, a.fps, threads=a.threads,
                                progress=lambda pct, _: print(f"\r  进度 {pct:5.1f}%", end="", flush=True),
                                log=lambda s: print("\n  " + s))
             srt, txt = save_outputs(v, segs)
             print(f"  已保存（{len(segs)} 条）：\n    {srt}\n    {txt}")
+            done += 1
         except Exception as e:  # noqa: BLE001
             print(f"\n  失败：{e}")
+            failed += 1
+    print(f"\n完成：成功 {done}，跳过 {skipped}，失败 {failed}，共 {len(videos)} 个视频。")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
