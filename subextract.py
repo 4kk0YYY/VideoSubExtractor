@@ -116,12 +116,130 @@ def save_outputs(video, segments):
     return base + ".srt", base + ".txt"
 
 
+def _is_cjk(ch: str) -> bool:
+    return ("一" <= ch <= "鿿" or "぀" <= ch <= "ヿ" or "가" <= ch <= "힯"
+            or ch in "，。！？、；：“”‘’（）《》…—｜")
+
+
+def join_pieces(pieces):
+    """把多个文字块拼成一句：中文与中文之间不加空格，其余加一个空格。"""
+    out = ""
+    for s in pieces:
+        s = s.strip()
+        if not s:
+            continue
+        if out and not (_is_cjk(out[-1]) and _is_cjk(s[0])):
+            out += " "
+        out += s
+    return out
+
+
 def similar(a: str, b: str, th: float = 0.8) -> bool:
     if a == b:
         return True
     if not a or not b:
         return False
     return difflib.SequenceMatcher(None, a, b).ratio() >= th
+
+
+# ---------------------------------------------------------------- 字幕位置
+def video_size(video):
+    import cv2
+    cap = cv2.VideoCapture(video)
+    w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    cap.release()
+    return int(w), int(h)
+
+
+def default_region(video):
+    """检测不到时的默认区域：横屏取下方 1/4，竖屏取中下部（短视频字幕常见位置）。"""
+    w, h = video_size(video)
+    return (0.55, 0.85) if h > w else (0.75, 1.0)
+
+
+def detect_region(video, samples=8, threads=1, should_stop=None):
+    """
+    自动检测字幕所在的高度区域，返回 (起, 止)（占画面高度的比例），找不到返回 None。
+
+    做法：在视频中均匀抽 samples 帧做整幅文字识别，按高度把文字块聚成若干行带，
+    字幕带的特征是：水平居中、多帧都出现、而且内容在变化。
+    以此排除固定标题、角落水印、底部作者简介（左对齐）等干扰文字。
+    """
+    import cv2
+    import numpy as np
+
+    engine = get_engine(threads)
+    cap = cv2.VideoCapture(video)
+    total = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    if not cap.isOpened() or total <= 0:
+        return None
+    boxes = []                      # (帧序号, 中心y, 上沿, 下沿, 文本)
+    for k in range(samples):
+        if should_stop and should_stop():
+            break
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * (0.05 + 0.9 * k / max(1, samples - 1))))
+        ok, f = cap.read()
+        if not ok:
+            continue
+        s = 960 / max(f.shape[:2])
+        if s < 1:
+            f = cv2.resize(f, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        h, w = f.shape[:2]
+        result, _ = engine(f)
+        for box, text, score in result or []:
+            text = text.strip()
+            if score < 0.6 or len(text) < 2:
+                continue
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            if abs((min(xs) + max(xs)) / 2 / w - 0.5) > 0.15:     # 不居中的不是字幕
+                continue
+            boxes.append((k, (min(ys) + max(ys)) / 2 / h, min(ys) / h, max(ys) / h, text))
+    cap.release()
+    if not boxes:
+        return None
+
+    boxes.sort(key=lambda b: b[1])
+    bands = [[boxes[0]]]
+    for b in boxes[1:]:
+        if b[1] - bands[-1][-1][1] < 0.05:
+            bands[-1].append(b)
+        else:
+            bands.append([b])
+
+    best, best_key = None, None
+    for band in bands:
+        frames = {b[0] for b in band}
+        texts = {b[4] for b in band}
+        if len(frames) < max(3, samples * 0.25) or len(texts) < 3:
+            continue                                    # 出现太少或内容不变（固定标题）
+        key = (len(texts), np.median([b[1] for b in band]))   # 内容变化最多者；并列取更靠下
+        if best_key is None or key > best_key:
+            best, best_key = band, key
+    if best is None:
+        return None
+
+    tops = np.array([b[2] for b in best])
+    bots = np.array([b[3] for b in best])
+    # 用这一带文字的最上沿/最下沿（多行字幕的第二行只占少数帧，不能当离群值丢掉），再留半行余量
+    pad = float(np.median(bots - tops)) * 0.6
+    top = max(0.0, float(tops.min()) - pad)
+    bot = min(1.0, float(bots.max()) + pad)
+    if bot - top < 0.05:
+        mid = (top + bot) / 2
+        top, bot = max(0.0, mid - 0.025), min(1.0, mid + 0.025)
+    return round(top, 3), round(bot, 3)
+
+
+def resolve_region(video, threads=1, log=print, should_stop=None):
+    """自动检测字幕区域；检测不到时按横竖屏使用默认区域。"""
+    region = detect_region(video, threads=threads, should_stop=should_stop)
+    if region:
+        log(f"自动检测字幕位置：画面高度 {region[0]:.0%} ~ {region[1]:.0%}")
+        return region
+    region = default_region(video)
+    log(f"未检测到明显的字幕，使用默认区域：画面高度 {region[0]:.0%} ~ {region[1]:.0%}")
+    return region
 
 
 # ---------------------------------------------------------------- 预览
@@ -193,9 +311,9 @@ def extract_ocr(video, region=(0.75, 1.0), sample_fps=1.0, diff_th=6.0,
             result, _ = engine(crop)
             ocr_calls += 1
             if result:
-                # 按从上到下、从左到右排序后拼接
+                # 按行（从上到下）、行内从左到右排序后拼接；多行字幕拼成一句
                 result.sort(key=lambda r: (round(r[0][0][1] / 20), r[0][0][0]))
-                text = " ".join(r[1].strip() for r in result if r[2] >= min_score).strip()
+                text = join_pieces(r[1] for r in result if r[2] >= min_score)
             else:
                 text = ""
             if text and not similar(text, last_text):
@@ -245,8 +363,8 @@ def main():
     p.add_argument("video", nargs="+", help="视频文件或文件夹（可多个）")
     p.add_argument("--no-recursive", action="store_true", help="文件夹不包含子文件夹")
     p.add_argument("--redo", action="store_true", help="已有同名 .srt 的视频也重新提取（默认跳过）")
-    p.add_argument("--region", default="0.75,1.0",
-                   help="字幕区域，画面高度的比例 起,止（默认 0.75,1.0 即下方 1/4）")
+    p.add_argument("--region", default="auto",
+                   help="字幕区域，画面高度的比例 起,止，如 0.8,1.0；默认 auto 为每个视频自动检测")
     p.add_argument("--fps", type=float, default=1.0,
                    help="每秒抽帧数（默认 1；0.5 = 每 2 秒一帧）")
     p.add_argument("--threads", type=int, default=1,
@@ -254,7 +372,7 @@ def main():
     a = p.parse_args()
 
     set_low_priority()
-    region = tuple(float(x) for x in a.region.split(","))
+    fixed = None if a.region == "auto" else tuple(float(x) for x in a.region.split(","))
     videos = []
     for path in a.video:
         found = find_videos(path, not a.no_recursive)
@@ -269,6 +387,7 @@ def main():
             continue
         print(f"\n[{i}/{len(videos)}] {v}")
         try:
+            region = fixed or resolve_region(v, a.threads, log=lambda s: print("  " + s))
             segs = extract_ocr(v, region, a.fps, threads=a.threads,
                                progress=lambda pct, _: print(f"\r  进度 {pct:5.1f}%", end="", flush=True),
                                log=lambda s: print("\n  " + s))
